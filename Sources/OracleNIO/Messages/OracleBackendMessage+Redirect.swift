@@ -25,7 +25,8 @@ public struct OracleRedirectError: Error, Sendable, CustomStringConvertible {
         case transportMismatch
         /// The listeners kept redirecting past ``OracleConnection/maximumRedirects``.
         case tooManyRedirects
-        /// The address the listener named could not be reached; ``underlying`` says why.
+        /// The address the listener named could not be reached, or the caller's
+        /// ``OracleConnection/Configuration/redirectDialAddress`` threw; ``underlying`` says why.
         case targetUnreachable
         /// The listener at the address the first one named refused the connection;
         /// ``underlying`` is its ``OracleListenerRefusedError``.

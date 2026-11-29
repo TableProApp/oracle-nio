@@ -145,6 +145,18 @@ import Testing
         #expect(second.getConnectString() == handedBack)
     }
 
+    @Test func aRedirectHopNamesItsTargetForTLSAndDialsItUnlessRouted() throws {
+        var config = makeConfig(host: "127.0.0.1", port: 15211)
+        config.options.tlsServerName = "scan.example.com"
+        config.dialAddress = ("127.0.0.1", 15212)
+        let redirected = try config.followingRedirect(
+            redirect("(ADDRESS=(PROTOCOL=TCP)(HOST=node1.example.com)(PORT=1521))")
+        )
+        #expect(redirected.serverNameForTLS == "node1.example.com")
+        #expect(redirected.dialAddress == nil)
+        #expect(config.serverNameForTLS == "scan.example.com")
+    }
+
     @Test func plainTCPIsNotSentToATCPSAddress() {
         #expect(
             reason(of: {

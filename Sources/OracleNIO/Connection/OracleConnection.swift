@@ -255,10 +255,11 @@ public final class OracleConnection: Sendable {
                 connectFuture = eventLoop.makeSucceededFuture(channel)
             case .connectTCP(let host, let port):
                 let refused = NIOLockedValueBox(false)
+                let dial = configuration.dialAddress ?? (host, port)
                 connectFuture = makeBootstrap(
                     on: eventLoop, configuration: configuration, refused: refused
                 )
-                .connect(host: host, port: port)
+                .connect(host: dial.host, port: dial.port)
                 .flatMapErrorThrowing { error in
                     #if canImport(Network)
                         if refused.withLockedValue({ $0 }) { throw NWError.posix(.ECONNREFUSED) }
@@ -513,11 +514,54 @@ extension OracleConnection: OracleConnectionProtocol {
             } catch {
                 throw OracleSQLError.connectionError(underlying: error)
             }
+            if let route = configuration.redirectDialAddress {
+                do {
+                    configuration.dialAddress = try await Self.dialAddress(route, for: configuration, on: eventLoop)
+                } catch let error as CancellationError {
+                    throw error
+                } catch let error as OracleSQLError {
+                    throw error
+                } catch {
+                    throw Self.redirectFailure(.targetUnreachable, configuration, error)
+                }
+            }
             redirects += 1
             logger.debug(
                 "Following listener redirect \(redirects) of at most \(Self.maximumRedirects)",
                 metadata: [.connectionID: "\(connectionID)"]
             )
+        }
+    }
+
+    // The caller's route counts against the deadline of the whole chain, and a cancelled connect
+    // stops waiting for it. One that never answers is left running on its own, cancelled.
+    private static func dialAddress(
+        _ route: @escaping @Sendable (_ host: String, _ port: Int) async throws -> (host: String, port: Int),
+        for configuration: OracleConnection.Configuration,
+        on eventLoop: EventLoop
+    ) async throws -> (host: String, port: Int) {
+        let host = configuration.host
+        let port = configuration.port
+        let answer = FirstAnswer<(host: String, port: Int)>()
+        let routing = Task {
+            do {
+                answer.give(.success(try await route(host, port)))
+            } catch {
+                answer.give(.failure(error))
+            }
+        }
+        let timer = configuration.loginDeadline.map { deadline in
+            eventLoop.scheduleTask(deadline: deadline) {
+                answer.give(.failure(OracleSQLError.loginHandshakeTimedOut(phase: "connect")))
+                routing.cancel()
+            }
+        }
+        defer { timer?.cancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { answer.wait(with: $0) }
+        } onCancel: {
+            answer.give(.failure(CancellationError()))
+            routing.cancel()
         }
     }
 
@@ -782,3 +826,43 @@ extension OracleConnection {
         }
     }
 #endif
+
+// Resumes the one waiter with whichever answer comes first, whether it comes before or after the
+// waiter arrives; every later answer is dropped.
+final class FirstAnswer<Value: Sendable>: Sendable {
+    private enum State {
+        case pending(CheckedContinuation<Value, any Error>?)
+        case answered(Result<Value, any Error>)
+        case done
+    }
+
+    private let state = NIOLockedValueBox(State.pending(nil))
+
+    func wait(with continuation: CheckedContinuation<Value, any Error>) {
+        let early = self.state.withLockedValue { state -> Result<Value, any Error>? in
+            guard case .answered(let result) = state else {
+                state = .pending(continuation)
+                return nil
+            }
+            state = .done
+            return result
+        }
+        if let early { continuation.resume(with: early) }
+    }
+
+    func give(_ result: Result<Value, any Error>) {
+        let waiter = self.state.withLockedValue { state -> CheckedContinuation<Value, any Error>? in
+            switch state {
+            case .pending(let continuation?):
+                state = .done
+                return continuation
+            case .pending(nil):
+                state = .answered(result)
+                return nil
+            case .answered, .done:
+                return nil
+            }
+        }
+        waiter?.resume(with: result)
+    }
+}
