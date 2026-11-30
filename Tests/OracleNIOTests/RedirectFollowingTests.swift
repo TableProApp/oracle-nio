@@ -107,8 +107,8 @@ import Testing
         }
     }
 
-    static func redirect(toPort port: Int, connectData: String?) -> ByteBuffer {
-        let address = "(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=\(port)))"
+    static func redirect(toHost host: String = "127.0.0.1", port: Int, connectData: String?) -> ByteBuffer {
+        let address = "(ADDRESS=(PROTOCOL=TCP)(HOST=\(host))(PORT=\(port)))"
         let payload = Array((connectData.map { "\(address)\0\($0)" } ?? address).utf8)
         var buffer = ByteBuffer()
         buffer.writeInteger(UInt16(10))
@@ -168,7 +168,7 @@ import Testing
         let handedBack = "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=orcl)(SERVER=dedicated)(INSTANCE_NAME=orcl1)))"
         let target = try await Listener { _ in Self.refuse(code: 12514) }
         let scan = try await Listener { [targetPort = target.port] _ in
-            Self.redirect(toPort: targetPort, connectData: handedBack)
+            Self.redirect(port: targetPort, connectData: handedBack)
         }
 
         let error = await Self.connectError(Self.configuration(port: scan.port))
@@ -189,7 +189,7 @@ import Testing
 
     @Test func stopsAfterTheMaximumNumberOfRedirects() async throws {
         let loop = try await Listener { ownPort in
-            Self.redirect(toPort: ownPort, connectData: "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=orcl)))")
+            Self.redirect(port: ownPort, connectData: "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=orcl)))")
         }
 
         let error = await Self.connectError(Self.configuration(port: loop.port))
@@ -206,7 +206,7 @@ import Testing
         let closedPort = closed.port
         try await closed.close()
         let scan = try await Listener { _ in
-            Self.redirect(toPort: closedPort, connectData: "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=orcl)))")
+            Self.redirect(port: closedPort, connectData: "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=orcl)))")
         }
 
         let started = ContinuousClock.now
@@ -246,7 +246,7 @@ import Testing
     @Test func theLoginDeadlineCoversTheWholeChain() async throws {
         let silent = try await Listener { _ in nil }
         let scan = try await Listener { [silentPort = silent.port] _ in
-            Self.redirect(toPort: silentPort, connectData: "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=orcl)))")
+            Self.redirect(port: silentPort, connectData: "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=orcl)))")
         }
         var configuration = Self.configuration(port: scan.port)
         configuration.options.loginTimeout = .seconds(1)
@@ -260,9 +260,85 @@ import Testing
         try await silent.close()
     }
 
+    // A tunnel reaches the first listener only, so the hop goes to the forward the caller
+    // opened to the target, and everything that names the hop still names the target.
+    @Test func aRoutedHopDialsTheAddressTheCallerGivesAndNamesTheTarget() async throws {
+        let forward = try await Listener { _ in Self.refuse(code: 12514) }
+        let scan = try await Listener { _ in
+            Self.redirect(
+                toHost: "node2.invalid", port: 1531,
+                connectData: "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=orcl)))"
+            )
+        }
+        let asked = NIOLockedValueBox<[String]>([])
+        var configuration = Self.configuration(port: scan.port)
+        configuration.redirectDialAddress = { [forwardPort = forward.port] host, port in
+            asked.withLockedValue { $0.append("\(host):\(port)") }
+            return ("127.0.0.1", forwardPort)
+        }
+
+        let error = await Self.connectError(configuration)
+
+        let redirect = try #require(error?.underlying as? OracleRedirectError)
+        #expect(redirect.reason == .targetRefused)
+        #expect(redirect.host == "node2.invalid")
+        #expect(redirect.port == 1531)
+        #expect(asked.withLockedValue { $0 } == ["node2.invalid:1531"])
+        let hop = try #require(forward.received.withLockedValue { $0 }.first)
+        #expect(hop.packetFlags == Constants.TNS_PACKET_FLAG_REDIRECT)
+        try await scan.close()
+        try await forward.close()
+    }
+
+    @Test func aRouteThatFailsIsTheRedirectsFailureAndDialsNothing() async throws {
+        struct NoForward: Error {}
+        let scan = try await Listener { _ in
+            Self.redirect(
+                toHost: "node2.invalid", port: 1531,
+                connectData: "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=orcl)))"
+            )
+        }
+        var configuration = Self.configuration(port: scan.port)
+        configuration.redirectDialAddress = { _, _ in throw NoForward() }
+
+        let error = await Self.connectError(configuration)
+
+        let redirect = try #require(error?.underlying as? OracleRedirectError)
+        #expect(redirect.reason == .targetUnreachable)
+        #expect(redirect.host == "node2.invalid")
+        #expect(redirect.port == 1531)
+        #expect(redirect.underlying is NoForward)
+        #expect(scan.received.withLockedValue { $0.count } == 1)
+        try await scan.close()
+    }
+
+    // The forward the caller opens is part of the chain, so a route that never answers ends the
+    // connect when one login would have.
+    @Test func aRouteThatNeverAnswersEndsWithTheLoginDeadline() async throws {
+        let scan = try await Listener { _ in
+            Self.redirect(
+                toHost: "node2.invalid", port: 1531,
+                connectData: "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=orcl)))"
+            )
+        }
+        var configuration = Self.configuration(port: scan.port)
+        configuration.options.loginTimeout = .seconds(1)
+        configuration.redirectDialAddress = { _, _ in
+            try await Task.sleep(for: .seconds(30))
+            return ("127.0.0.1", 1)
+        }
+
+        let started = ContinuousClock.now
+        let error = await Self.connectError(configuration)
+
+        #expect(ContinuousClock.now - started < .seconds(3))
+        #expect(error?.code == .loginHandshakeTimedOut)
+        try await scan.close()
+    }
+
     @Test func aCallerThatDoesNotFollowGetsTheTarget() async throws {
         let scan = try await Listener { _ in
-            Self.redirect(toPort: 1599, connectData: "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=orcl)))")
+            Self.redirect(port: 1599, connectData: "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=orcl)))")
         }
         var configuration = Self.configuration(port: scan.port)
         configuration.followsListenerRedirects = false

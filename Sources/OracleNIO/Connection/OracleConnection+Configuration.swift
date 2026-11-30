@@ -220,9 +220,16 @@ extension OracleConnection {
 
         /// Whether a TNS redirect from the listener, as a RAC SCAN listener, a shared
         /// server or Connection Manager sends, is followed to the address it names.
-        /// Turn it off when ``host`` is a forward that only reaches the first listener:
-        /// the redirect then fails with an ``OracleRedirectError`` naming the target.
+        /// Turn it off when ``host`` is a forward that only reaches the first listener and
+        /// no ``redirectDialAddress`` reaches the target: the redirect then fails with an
+        /// ``OracleRedirectError`` naming the target.
         public var followsListenerRedirects: Bool = true
+
+        /// Maps the address a listener redirects to onto the address the next hop dials, such
+        /// as a local forward through the tunnel that reached the first listener. The hop still
+        /// names the target, for TLS and in its errors. When `nil`, the hop dials the target.
+        public var redirectDialAddress:
+            (@Sendable (_ host: String, _ port: Int) async throws -> (host: String, port: Int))?
 
         /// A string with the format `host=<host>;port=<port>` that specifies the host and port of
         /// the PL/SQL debugger.
@@ -423,6 +430,9 @@ extension OracleConnection {
         // When the whole connect has to be over, dial and login of every hop included.
         internal var loginDeadline: NIODeadline?
 
+        // Where this hop's TCP connection goes when it is not ``host`` itself.
+        internal var dialAddress: (host: String, port: Int)?
+
         internal var dialTimeout: TimeAmount {
             guard let loginDeadline else { return self.options.connectTimeout }
             return max(.milliseconds(1), min(self.options.connectTimeout, loginDeadline - .now()))
@@ -473,6 +483,9 @@ extension OracleConnection {
 
             var copy = self
             copy.endpointInfo = .connectTCP(host: target.host, port: target.port)
+            copy.dialAddress = nil
+            // A configured name is the first listener's; the hop's certificate names its target.
+            copy.options.tlsServerName = nil
             // A second listener can name an address and nothing else; the descriptor the
             // first one handed back still names the instance it chose.
             copy.redirectConnectString = redirect.connectData ?? self.redirectConnectString
