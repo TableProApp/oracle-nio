@@ -1015,15 +1015,19 @@ extension OracleFrontendMessageEncoder {
         let encodedServerKey = try Array(_hexString: authSessionKey.value)
         let sessionKeyPartA = try decryptCBC(passwordHash, encodedServerKey)
 
-        // generate second half of session key; in padded mode the server reads an 11G key as 40 bytes and padding
-        let clientKeyLength = kind == .elevenG && padsSessionKeys ? 40 : sessionKeyPartA.count
-        let sessionKeyPartB = [UInt8].random(count: clientKeyLength)
+        // the server sends a CSK salt only when it derives the combo key with PBKDF2 (12c and later)
+        let cskSalt = parameters["AUTH_PBKDF2_CSK_SALT"]
+
+        // generate second half of session key. Padded mode is the 11g MD5 exchange, where the server reads an 11G key
+        // as 40 bytes and padding; AUTH_PASSWORD there checks a password guess as cheaply as the known padding does.
+        let padsClientKey = kind == .elevenG && padsSessionKeys && cskSalt == nil && sessionKeyPartA.count == 48
+        let sessionKeyPartB = [UInt8].random(count: padsClientKey ? 40 : sessionKeyPartA.count)
         let encodedClientKey = try encryptCBC(passwordHash, sessionKeyPartB)
         sessionKey = String(encodedClientKey.hexString.uppercased().prefix(sessionKeyPartA.count * 2))
 
-        // create combo key; the server sends a CSK salt only when it derives the key with PBKDF2 (12c and later)
+        // create combo key
         let comboKey: [UInt8]
-        if let cskSalt = parameters["AUTH_PBKDF2_CSK_SALT"] {
+        if let cskSalt {
             let mixingSalt = try Array(_hexString: cskSalt.value)
             guard
                 let sderCountStr = parameters["AUTH_PBKDF2_SDER_COUNT"],

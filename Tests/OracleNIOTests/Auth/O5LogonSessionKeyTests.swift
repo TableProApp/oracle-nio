@@ -76,6 +76,27 @@ import Testing
         }
     #endif
 
+    // The known padding would give a cheap check of a password guess where PBKDF2 makes AUTH_PASSWORD's check costly.
+    @Test func pbkdf2ExchangeNeverPadsTheClientKey() throws {
+        let serverKey = [UInt8].random(count: 48)
+        let hash = Self.passwordHash(.elevenG)
+        let cskSalt = [UInt8].random(count: 16)
+        var parameters = Self.parameters(
+            .elevenG, encryptedServerKey: try Array(encryptCBC(hash, serverKey).prefix(48)))
+        parameters.elements["AUTH_PBKDF2_CSK_SALT"] = .init(value: cskSalt.hexString.uppercased(), flags: 0)
+        parameters.elements["AUTH_PBKDF2_SDER_COUNT"] = .init(value: "3", flags: 0)
+
+        let verifier = try Self.generate(.elevenG, parameters, padsSessionKeys: true)
+
+        let clientKey = try decryptCBC(hash, Array(_hexString: verifier.sessionKey))
+        #expect(clientKey.count == 48)
+        #expect(Array(clientKey.suffix(8)) != [UInt8](repeating: 8, count: 8))
+        let mixed = Array(clientKey.prefix(24) + serverKey.prefix(24)).hexString.uppercased()
+        let comboKey = try getDerivedKey(key: Array(mixed.utf8), salt: cskSalt, length: 24, iterations: 3)
+        #expect(verifier.comboKey == comboKey)
+        #expect(try Self.decryptPassword(verifier.encodedPassword, comboKey) == Self.password)
+    }
+
     @Test func unpaddedServerGetsAFortyEightByteClientKey() throws {
         let serverKey = [UInt8].random(count: 48)
         let hash = Self.passwordHash(.elevenG)
