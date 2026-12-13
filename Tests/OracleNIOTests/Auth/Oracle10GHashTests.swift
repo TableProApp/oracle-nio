@@ -59,9 +59,13 @@ import Testing
 }
 
 @Suite("VerifierKind dispatch") struct VerifierKindTests {
-    @Test("Recognizes 10G verifier flag 0x939")
+    @Test("Recognizes 10G verifier flag 0x939 where DES is available")
     func tenG() throws {
-        #expect(try VerifierKind(verifierFlag: 0x939) == .tenG)
+        #if canImport(CommonCrypto)
+            #expect(try VerifierKind(verifierFlag: 0x939) == .tenG)
+        #else
+            #expect(throws: OracleSQLError.self) { try VerifierKind(verifierFlag: 0x939) }
+        #endif
     }
 
     @Test("Recognizes both 11G variants")
