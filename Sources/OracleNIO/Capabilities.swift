@@ -33,6 +33,9 @@ struct Capabilities: Sendable, Hashable {
     var acceptFlags0: UInt8 = 0
     var acceptFlags1: UInt8 = 0
     var clrChunkFormat = CLRChunkFormat.big
+    // Unless both sides set O5LOGON_NP (11.2.0.1 and earlier never do), an 11G verifier's session keys are 40 bytes
+    // padded to 48, and the server refuses an unpadded client key with ORA-01017.
+    var padsSessionKeys = false
 
     /// Whether to run the native network encryption (ANO) handshake after accept.
     ///
@@ -193,6 +196,12 @@ struct Capabilities: Sendable, Hashable {
             at: serverCapabilities.readerIndex + Constants.TNS_CCAP_TTC3, as: UInt8.self
         )
         self.clrChunkFormat = (ttc3 ?? 0) & Constants.TNS_CCAP_BIG_CHUNK_CLR != 0 ? .big : .small
+        if let logonTypes = serverCapabilities.getInteger(
+            at: serverCapabilities.readerIndex + Constants.TNS_CCAP_LOGON_TYPES, as: UInt8.self
+        ) {
+            let clientLogonTypes = self.compileCapabilities[Constants.TNS_CCAP_LOGON_TYPES]
+            self.padsSessionKeys = logonTypes & clientLogonTypes & Constants.TNS_CCAP_O5LOGON_NP == 0
+        }
         if let ttcFieldVersion, ttcFieldVersion < self.ttcFieldVersion {
             self.ttcFieldVersion = ttcFieldVersion
             self.compileCapabilities[Constants.TNS_CCAP_FIELD_VERSION] =

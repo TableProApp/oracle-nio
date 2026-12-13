@@ -34,7 +34,12 @@ enum VerifierKind: Sendable, Equatable {
     init(verifierFlag: UInt32?) throws {
         switch verifierFlag {
         case Constants.TNS_VERIFIER_TYPE_10G:
-            self = .tenG
+            // The 10G hash needs DES, which only CommonCrypto provides here.
+            #if canImport(CommonCrypto)
+                self = .tenG
+            #else
+                throw OracleSQLError.unsupportedVerifierType(Constants.TNS_VERIFIER_TYPE_10G)
+            #endif
         case Constants.TNS_VERIFIER_TYPE_11G_1, Constants.TNS_VERIFIER_TYPE_11G_2:
             self = .elevenG
         case Constants.TNS_VERIFIER_TYPE_12C:
@@ -429,7 +434,8 @@ struct OracleFrontendMessageEncoder {
                 password: password,
                 newPassword: newPassword,
                 parameters: parameters,
-                kind: verifierKind
+                kind: verifierKind,
+                padsSessionKeys: self.capabilities.padsSessionKeys
             )
             comboKey = _comboKey
 
@@ -930,12 +936,13 @@ extension OracleFrontendMessageEncoder {
         return authMode
     }
 
-    private static func generateVerifier(
+    static func generateVerifier(
         username: String,
         password: String,
         newPassword: String?,
         parameters: OracleBackendMessage.Parameter,
-        kind: VerifierKind
+        kind: VerifierKind,
+        padsSessionKeys: Bool
     ) throws -> (
         sessionKey: String,
         speedyKey: String?,
@@ -956,7 +963,8 @@ extension OracleFrontendMessageEncoder {
                 expected: "AUTH_VFR_DATA", in: parameters
             )
         }
-        let verifierData = try Array(_hexString: authVFRData.value)
+        // A 10G verifier has no salt: its AUTH_VFR_DATA value is empty.
+        let verifierData = kind == .tenG ? [] : try Array(_hexString: authVFRData.value)
         let keyLength: Int
 
         // create password hash
@@ -964,9 +972,9 @@ extension OracleFrontendMessageEncoder {
         let passwordKey: [UInt8]?
         switch kind {
         case .tenG:
-            keyLength = 24
+            keyLength = 16
             let tenGHash = oracle10GHash(username: username, password: originalPassword)
-            passwordHash = tenGHash + [UInt8](repeating: 0, count: 16)
+            passwordHash = tenGHash + [UInt8](repeating: 0, count: 8)
             passwordKey = nil
         case .elevenG:
             keyLength = 24
@@ -1007,22 +1015,19 @@ extension OracleFrontendMessageEncoder {
         let encodedServerKey = try Array(_hexString: authSessionKey.value)
         let sessionKeyPartA = try decryptCBC(passwordHash, encodedServerKey)
 
-        // generate second half of session key
-        let sessionKeyPartB = [UInt8].random(count: sessionKeyPartA.count)
-        let encodedClientKey = try encryptCBC(passwordHash, sessionKeyPartB)
+        // the server sends a CSK salt only when it derives the combo key with PBKDF2 (12c and later)
+        let cskSalt = parameters["AUTH_PBKDF2_CSK_SALT"]
 
-        // create combo key; a 48-byte server session key selects the legacy
-        // 11g/10g derivation, everything else uses the 12c PBKDF2 derivation
+        // generate second half of session key. Padded mode is the 11g MD5 exchange, where the server reads an 11G key
+        // as 40 bytes and padding; AUTH_PASSWORD there checks a password guess as cheaply as the known padding does.
+        let padsClientKey = kind == .elevenG && padsSessionKeys && cskSalt == nil && sessionKeyPartA.count == 48
+        let sessionKeyPartB = [UInt8].random(count: padsClientKey ? 40 : sessionKeyPartA.count)
+        let encodedClientKey = try encryptCBC(passwordHash, sessionKeyPartB)
+        sessionKey = String(encodedClientKey.hexString.uppercased().prefix(sessionKeyPartA.count * 2))
+
+        // create combo key
         let comboKey: [UInt8]
-        if sessionKeyPartA.count != 48 {
-            sessionKey = String(
-                encodedClientKey.hexString.uppercased().prefix(64)
-            )
-            guard let cskSalt = parameters["AUTH_PBKDF2_CSK_SALT"] else {
-                throw OracleSQLError.missingParameter(
-                    expected: "AUTH_PBKDF2_CSK_SALT", in: parameters
-                )
-            }
+        if let cskSalt {
             let mixingSalt = try Array(_hexString: cskSalt.value)
             guard
                 let sderCountStr = parameters["AUTH_PBKDF2_SDER_COUNT"],
@@ -1040,16 +1045,19 @@ extension OracleFrontendMessageEncoder {
                 salt: mixingSalt, length: keyLength, iterations: sderCount
             )
         } else {
-            sessionKey = String(
-                encodedClientKey.hexString.uppercased().prefix(96)
-            )
-            var mixed = [UInt8](repeating: 0, count: 24)
-            for i in 16..<40 {
-                mixed[i - 16] = sessionKeyPartA[i] ^ sessionKeyPartB[i]
+            guard kind != .twelveC, sessionKeyPartA.count >= 16 + keyLength else {
+                throw OracleSQLError.missingParameter(
+                    expected: "AUTH_PBKDF2_CSK_SALT", in: parameters
+                )
             }
+            let mixed = (16..<(16 + keyLength)).map { sessionKeyPartA[$0] ^ sessionKeyPartB[$0] }
             let part1 = Array(Insecure.MD5.hash(data: Array(mixed[0..<16])))
-            let part2 = Array(Insecure.MD5.hash(data: Array(mixed[16..<24])))
-            comboKey = Array((part1 + part2).prefix(keyLength))
+            if keyLength == 16 {
+                comboKey = part1
+            } else {
+                let part2 = Array(Insecure.MD5.hash(data: Array(mixed[16..<24])))
+                comboKey = Array((part1 + part2).prefix(keyLength))
+            }
         }
 
         // generate speedy key for 12c verifiers only

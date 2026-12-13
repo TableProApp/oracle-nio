@@ -26,7 +26,7 @@ It's like [PostgresNIO](https://github.com/vapor/postgres-nio), but written for 
 
 ## Supported Oracle Database versions
 
-Oracle Database 12.1 or later.
+Oracle Database 11.1 or later.
 
 ## Connection methods
 
